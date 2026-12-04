@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace OCA\FilesCompress\Service;
 
 use OCP\Files\Folder;
+use OCP\Files\IFilenameValidator;
 use OCP\Files\IRootFolder;
 use OCP\Files\Node;
 use OCP\IL10N;
@@ -121,6 +122,7 @@ class ArchiveService {
 				$this->logger->error('files_compress: extract exited ' . $code . ': ' . $err, ['app' => 'files_compress']);
 				throw new ArchiveException($this->l->t('Extraction failed.'));
 			}
+			$this->fixNames($destLocal);
 		} elseif (str_ends_with($lower, '.gz') || str_ends_with($lower, '.bz2')) {
 			// Single decompressed stream → one file. Strip the .gz/.bz2 suffix;
 			// stdout is wired straight to the destination file (no temp).
@@ -211,6 +213,38 @@ class ArchiveService {
 	}
 
 	/** Targeted, recursive scan of the new path so the cache picks it up. */
+	/**
+	 * Extracted entries as Nextcloud can show them: symbolic links removed; names in composed
+	 * Unicode (an archive from macOS may hold decomposed ones, which the scanner skips); names
+	 * Nextcloud refuses (a backslash, .htaccess, *.part, ...) made valid by its own rules.
+	 */
+	private function fixNames(string $dir): void {
+		$validator = interface_exists(IFilenameValidator::class) ? \OCP\Server::get(IFilenameValidator::class) : null;
+		$entries = new \RecursiveIteratorIterator(
+			new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
+			\RecursiveIteratorIterator::CHILD_FIRST
+		);
+		foreach ($entries as $entry) {
+			$path = $entry->getPathname();
+			if (is_link($path)) {
+				@unlink($path);
+				continue;
+			}
+			$name = $entry->getFilename();
+			$new = mb_convert_encoding($name, 'UTF-8', 'UTF-8');
+			if (class_exists(\Normalizer::class)) {
+				$new = \Normalizer::normalize($new, \Normalizer::FORM_C) ?: $new;
+			}
+			if ($validator !== null && !$validator->isFilenameValid($new) && method_exists($validator, 'sanitizeFilename')) {
+				$new = $validator->sanitizeFilename($new);
+			}
+			$target = $entry->getPath() . '/' . $new;
+			if ($new !== $name && $new !== '' && !file_exists($target)) {
+				@rename($path, $target);
+			}
+		}
+	}
+
 	private function rescan(Folder $parent, string $name): void {
 		$internal = $parent->getInternalPath();
 		$path = ($internal === '' ? '' : $internal . '/') . $name;
